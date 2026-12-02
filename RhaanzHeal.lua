@@ -1,6 +1,6 @@
 print("RhaanzHeal: file loaded")
 
--- RhaanzHeal: step 19 - native debuff widgets (works in combat) + pets
+-- RhaanzHeal: step 20 - test mode + separate (decoupled) pet frame
 
 local PARTY_UNITS = { "player", "party1", "party2", "party3", "party4" }
 local FOCUS_GAP = 8
@@ -20,6 +20,8 @@ local raidSelf         -- the raid bar that is you
 local db
 local pendingApply = false
 local pendingLayout = false
+-- test mode state (/rh test): sample frames to drag around
+local TEST = { mode = false, raid = false, prevUnlocked = false, refresh = nil }
 
 local tracks = {}               -- tracks[unit][spellName] = { icon, duration, expires }
 local auraBlindCombat = false   -- true once the game refuses aura reads this combat
@@ -147,9 +149,15 @@ raidContainer:SetPoint("TOPLEFT", container, "TOPLEFT", 0, 0)
 raidContainer:SetSize(DEFAULTS.raidWidth, 100)
 raidContainer:Hide()
 
--- pets get their own group underneath the main bars
-local petContainer = CreateFrame("Frame", nil, container)
-petContainer:SetPoint("TOPLEFT", container, "TOPLEFT", 0, -200)
+-- pets are their own movable group (separate from the main bars)
+local petAnchor = CreateFrame("Frame", "RhaanzHealPetAnchor", UIParent)
+petAnchor:SetSize(1, 1)
+petAnchor:SetMovable(true)
+petAnchor:SetClampedToScreen(true)
+petAnchor:SetPoint("TOPLEFT", container, "BOTTOMLEFT", 0, -8)
+
+local petContainer = CreateFrame("Frame", nil, petAnchor)
+petContainer:SetPoint("TOPLEFT", petAnchor, "TOPLEFT", 0, 0)
 petContainer:SetSize(DEFAULTS.width, 10)
 petContainer:Hide()
 
@@ -184,6 +192,58 @@ handle:SetScript("OnDragStop", function()
     end
 end)
 handle:Hide()
+
+local ApplyPetPosition, SetUnlocked
+do
+-- pets: their own drag handle and saved position
+local petHandle = CreateFrame("Frame", nil, petAnchor)
+petHandle:SetSize(110, 16)
+petHandle:SetPoint("BOTTOMLEFT", petAnchor, "TOPLEFT", 0, 2)
+petHandle.bg = petHandle:CreateTexture(nil, "BACKGROUND")
+petHandle.bg:SetAllPoints()
+petHandle.bg:SetColorTexture(0.2, 0.55, 0.95, 0.75)
+petHandle.text = petHandle:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+petHandle.text:SetPoint("CENTER")
+petHandle.text:SetText("Drag pets")
+petHandle:EnableMouse(true)
+petHandle:RegisterForDrag("LeftButton")
+petHandle:SetScript("OnDragStart", function()
+    -- detach from the main frame first so the pets move on their own
+    local l, t = petAnchor:GetLeft(), petAnchor:GetTop()
+    if l and t then
+        petAnchor:ClearAllPoints()
+        petAnchor:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", l, t)
+    end
+    petAnchor:StartMoving()
+end)
+petHandle:SetScript("OnDragStop", function()
+    petAnchor:StopMovingOrSizing()
+    local left, top = petAnchor:GetLeft(), petAnchor:GetTop()
+    if left and top then
+        petAnchor:ClearAllPoints()
+        petAnchor:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+        if db then db.petPos = { "TOPLEFT", "BOTTOMLEFT", left, top } end
+    end
+end)
+petHandle:Hide()
+
+-- until you move the pets once, they sit just below the main frame
+function ApplyPetPosition()
+    petAnchor:ClearAllPoints()
+    if db and db.petPos then
+        petAnchor:SetPoint(db.petPos[1], UIParent, db.petPos[2], db.petPos[3], db.petPos[4])
+    else
+        petAnchor:SetPoint("TOPLEFT", container, "BOTTOMLEFT", 0, -FOCUS_GAP)
+    end
+end
+
+-- lock / unlock: shows or hides both drag handles
+function SetUnlocked(flag)
+    flag = flag and true or false
+    handle:SetShown(flag)
+    petHandle:SetShown(flag and ((db and db.showPets) or TEST.mode) and true or false)
+end
+end -- pet handle
 
 local function SetGroupMode()
     local raid = IsInRaid()
@@ -1549,6 +1609,336 @@ C_Timer.NewTicker(0.25, function()
 end)
 
 ---------------------------------------------------------------
+-- Test mode (/rh test or the button in General): sample frames you can
+-- drag around. They are plain decorative frames, separate from the real
+-- bars, so they work with or without a group and never touch secure code.
+---------------------------------------------------------------
+local LayoutGhosts, SetTestMode
+do
+local FAKE_MAX = 32000
+local ghostMain, ghostPets = {}, {}
+local ghostFocus
+
+local testMainHolder = CreateFrame("Frame", nil, container)
+testMainHolder:SetSize(1, 1)
+testMainHolder:SetPoint("TOPLEFT", container, "TOPLEFT", 0, 0)
+testMainHolder:SetFrameLevel(container:GetFrameLevel() + 80)
+testMainHolder:Hide()
+
+local testPetHolder = CreateFrame("Frame", nil, petAnchor)
+testPetHolder:SetSize(1, 1)
+testPetHolder:SetPoint("TOPLEFT", petAnchor, "TOPLEFT", 0, 0)
+testPetHolder:SetFrameLevel(petAnchor:GetFrameLevel() + 80)
+testPetHolder:Hide()
+
+local function NewGhost(parent)
+    local g = CreateFrame("Frame", nil, parent)
+    g.bg = g:CreateTexture(nil, "BACKGROUND")
+    g.bg:SetAllPoints()
+    g.bg:SetColorTexture(0.08, 0.08, 0.08, 1)
+    g.fill = g:CreateTexture(nil, "ARTWORK", nil, 0)
+    g.fill:SetTexture(BAR_TEXTURE)
+    g.shield = g:CreateTexture(nil, "ARTWORK", nil, 1)
+    g.shield:SetColorTexture(1, 1, 1, 0.6)
+    g.inc = g:CreateTexture(nil, "ARTWORK", nil, 2)
+    g.inc:SetColorTexture(0.2, 1, 0.4, 0.55)
+    g.power = g:CreateTexture(nil, "ARTWORK", nil, 1)
+    g.power:SetColorTexture(0.1, 0.4, 1, 1)
+    g.tint = g:CreateTexture(nil, "ARTWORK", nil, 3)
+    g.tint:SetAllPoints()
+    g.tint:Hide()
+    g.dicon = g:CreateTexture(nil, "OVERLAY", nil, 1)
+    g.dicon:SetTexture(QUESTION_ICON)
+    g.dicon:Hide()
+    g.edges = {}
+    for i = 1, 4 do
+        local e = g:CreateTexture(nil, "OVERLAY", nil, 2)
+        e:SetColorTexture(1, 0.1, 0.1, 1)
+        e:Hide()
+        g.edges[i] = e
+    end
+    g.role = g:CreateTexture(nil, "OVERLAY")
+    g.role:SetTexture(ROLE_TEXTURE)
+    g.role:Hide()
+    g.name = g:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    g.name:SetJustifyH("LEFT")
+    g.name:SetWordWrap(false)
+    g.hp = g:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    g.hp:SetPoint("RIGHT", g, "RIGHT", -4, 0)
+    g.hp:SetJustifyH("RIGHT")
+    g.status = g:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    g.status:SetPoint("CENTER", 0, 0)
+    g:Hide()
+    return g
+end
+
+local function GetGhost(pool, parent, i)
+    if not pool[i] then pool[i] = NewGhost(parent) end
+    return pool[i]
+end
+
+local function FakeNum(n)
+    if n >= 1000 then return string.format("%.1fk", n / 1000) end
+    return tostring(math.floor(n))
+end
+
+local function PlaceGhostEdges(g, t, r, gr, b, a)
+    local e = g.edges
+    e[1]:ClearAllPoints(); e[1]:SetPoint("TOPLEFT");    e[1]:SetPoint("TOPRIGHT");    e[1]:SetHeight(t)
+    e[2]:ClearAllPoints(); e[2]:SetPoint("BOTTOMLEFT"); e[2]:SetPoint("BOTTOMRIGHT"); e[2]:SetHeight(t)
+    e[3]:ClearAllPoints(); e[3]:SetPoint("TOPLEFT");    e[3]:SetPoint("BOTTOMLEFT");  e[3]:SetWidth(t)
+    e[4]:ClearAllPoints(); e[4]:SetPoint("TOPRIGHT");   e[4]:SetPoint("BOTTOMRIGHT"); e[4]:SetWidth(t)
+    for i = 1, 4 do e[i]:SetColorTexture(r, gr, b, a) end
+end
+
+-- draws one sample bar using your current settings
+local function StyleGhost(g, spec, w, h)
+    g:SetSize(w, h)
+    local powerH = 0
+    if db.showPower and not spec.dead then
+        powerH = math.min(db.powerHeight or 4, h - 6)
+        if powerH < 1 then powerH = 0 end
+    end
+    local hh = h - powerH
+    local c = RAID_CLASS_COLORS[spec.class] or { r = 0.5, g = 0.5, b = 0.5 }
+    local hp = spec.dead and 0 or (spec.hp or 1)
+
+    g.fill:ClearAllPoints()
+    g.fill:SetPoint("TOPLEFT", g, "TOPLEFT", 0, 0)
+    g.fill:SetSize(math.max(w * hp, 0.01), hh)
+    g.fill:SetVertexColor(c.r, c.g, c.b, 1)
+
+    local x = w * hp
+    local sw = math.min(w - x, w * (spec.shield or 0))
+    if sw > 0.5 then
+        g.shield:ClearAllPoints()
+        g.shield:SetPoint("TOPLEFT", g, "TOPLEFT", x, 0)
+        g.shield:SetSize(sw, hh)
+        g.shield:Show()
+        x = x + sw
+    else
+        g.shield:Hide()
+    end
+    local iw = math.min(w - x, w * (spec.inc or 0))
+    if iw > 0.5 then
+        g.inc:ClearAllPoints()
+        g.inc:SetPoint("TOPLEFT", g, "TOPLEFT", x, 0)
+        g.inc:SetSize(iw, hh)
+        g.inc:Show()
+    else
+        g.inc:Hide()
+    end
+
+    if powerH > 0 then
+        g.power:ClearAllPoints()
+        g.power:SetPoint("BOTTOMLEFT", g, "BOTTOMLEFT", 0, 0)
+        g.power:SetSize(w * 0.75, powerH)
+        g.power:Show()
+    else
+        g.power:Hide()
+    end
+
+    -- sample dispellable debuff: bar tint + small icon
+    if spec.debuff and db.showDebuffs then
+        local col = db.colors[spec.debuff]
+        if db.debuffTint then
+            g.tint:SetColorTexture(col[1], col[2], col[3], (db.debuffTintAlpha or 35) / 100)
+            g.tint:Show()
+        else
+            g.tint:Hide()
+        end
+        if db.debuffIcons then
+            local size = math.max(8, math.floor(h * (db.debuffIconPct or 33) / 100 + 0.5))
+            g.dicon:SetSize(size, size)
+            g.dicon:ClearAllPoints()
+            g.dicon:SetPoint("BOTTOM", g, "BOTTOM", 0, powerH + 1)
+            g.dicon:Show()
+        else
+            g.dicon:Hide()
+        end
+    else
+        g.tint:Hide()
+        g.dicon:Hide()
+    end
+
+    -- sample aggro border
+    if spec.aggro and db.showAggro then
+        local a = db.colors.aggro
+        if db.aggroStyle == "GLOW" then
+            PlaceGhostEdges(g, math.max(2, math.floor((db.aggroGlowSize or 6) / 2)), a[1], a[2], a[3], 0.45)
+        else
+            PlaceGhostEdges(g, db.aggroThickness or 2, a[1], a[2], a[3], 1)
+        end
+        for i = 1, 4 do g.edges[i]:Show() end
+    else
+        for i = 1, 4 do g.edges[i]:Hide() end
+    end
+
+    -- role icon, name, health text
+    local rs = math.min(16, h - 4)
+    local coords = spec.role and ROLE_COORDS[spec.role]
+    if coords then
+        g.role:SetSize(rs, rs)
+        g.role:ClearAllPoints()
+        g.role:SetPoint("LEFT", g, "LEFT", 3, 0)
+        g.role:SetTexCoord(unpack(coords))
+        g.role:Show()
+    else
+        g.role:Hide()
+    end
+    local nx = 3 + rs + 3
+    g.name:ClearAllPoints()
+    g.name:SetPoint("LEFT", g, "LEFT", nx, 0)
+    g.name:SetWidth(math.max(10, w - nx - HealthReserve() - 3))
+    g.name:SetText(spec.name or "")
+    if spec.dead then g.name:SetTextColor(0.6, 0.6, 0.6) else g.name:SetTextColor(1, 1, 1) end
+
+    local path, _, flags = GameFontHighlightSmall:GetFont()
+    g.hp:SetFont(path, db.healthFontSize or 10, flags)
+    if spec.dead then
+        g.hp:SetText("")
+        g.status:SetText("Dead")
+        g.status:SetTextColor(1, 0.25, 0.25)
+    else
+        g.status:SetText("")
+        local txt = ""
+        if db.showHealthText then
+            local pct = math.floor(hp * 100 + 0.5)
+            local mode = db.healthFormat
+            if mode == "PERCENT" then
+                txt = pct .. "%"
+            elseif mode == "DEFICIT" then
+                txt = (hp >= 1) and "" or ("-" .. FakeNum((1 - hp) * FAKE_MAX))
+            elseif mode == "CURRENT" then
+                txt = FakeNum(hp * FAKE_MAX)
+            else
+                txt = FakeNum(hp * FAKE_MAX) .. "  " .. pct .. "%"
+            end
+        end
+        g.hp:SetText(txt)
+    end
+    g:Show()
+end
+
+local PARTY_CLASSES = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
+
+local function PartySpecs()
+    local _, pclass = UnitClass("player")
+    return {
+        { name = "Tankadin", class = "PALADIN", role = "TANK",    hp = 0.88, shield = 0.08, aggro = true },
+        { name = UnitName("player") or "You", class = pclass or "PRIEST", role = "HEALER", hp = 0.64, inc = 0.20 },
+        { name = "Stabby",   class = "ROGUE",   role = "DAMAGER", hp = 0.40, debuff = "magic" },
+        { name = "Frosty",   class = "MAGE",    role = "DAMAGER", hp = 0.92, debuff = "curse" },
+        { name = "Fallen",   class = "HUNTER",  role = "DAMAGER", dead = true },
+    }
+end
+
+local function RaidSpec(i)
+    local role = "DAMAGER"
+    if i <= 2 then role = "TANK" elseif i % 5 == 0 then role = "HEALER" end
+    local types = { "magic", "curse", "disease", "poison" }
+    return {
+        name = "Raider" .. i,
+        class = PARTY_CLASSES[(i - 1) % #PARTY_CLASSES + 1],
+        role = role,
+        hp = 0.30 + ((i * 37) % 70) / 100,
+        aggro = (i == 1),
+        dead = (i == 13),
+        debuff = (i % 7 == 0) and types[(i / 7) % 4 + 1] or nil,
+    }
+end
+
+local PET_SPECS = {
+    { name = "Wolf",     class = "HUNTER",  hp = 0.90 },
+    { name = "Imp",      class = "WARLOCK", hp = 0.70 },
+    { name = "Elemental", class = "MAGE",   hp = 0.55 },
+    { name = "Bear",     class = "DRUID",   hp = 0.95 },
+    { name = "Ghoul",    class = "PRIEST",  hp = 0.40 },
+    { name = "Cat",      class = "HUNTER",  hp = 0.80 },
+}
+
+function LayoutGhosts()
+    if not (TEST.mode and db) then return end
+    local pw, ph, ps = db.width, db.height, db.spacing
+    local rw, rh, rs = db.raidWidth, db.raidHeight, db.raidSpacing
+
+    for _, g in ipairs(ghostMain) do g:Hide() end
+    for _, g in ipairs(ghostPets) do g:Hide() end
+
+    local mainH
+    if TEST.raid then
+        local auraRoom = db.raidAuras and (MAX_RAID_AURAS * (rh - 3) + 3) or 0
+        local colStep = rw + db.raidColSpacing + auraRoom
+        local rowStep = rh + rs
+        for i = 1, 20 do
+            local g = GetGhost(ghostMain, testMainHolder, i)
+            StyleGhost(g, RaidSpec(i), rw, rh)
+            g:ClearAllPoints()
+            g:SetPoint("TOPLEFT", testMainHolder, "TOPLEFT",
+                math.floor((i - 1) / 5) * colStep, -((i - 1) % 5) * rowStep)
+        end
+        mainH = 5 * rowStep
+        for i = 1, #PET_SPECS do
+            local g = GetGhost(ghostPets, testPetHolder, i)
+            StyleGhost(g, PET_SPECS[i], rw, rh)
+            g:ClearAllPoints()
+            g:SetPoint("TOPLEFT", testPetHolder, "TOPLEFT",
+                math.floor((i - 1) / 5) * (rw + db.raidColSpacing), -((i - 1) % 5) * rowStep)
+        end
+    else
+        local specs = PartySpecs()
+        for i = 1, #specs do
+            local g = GetGhost(ghostMain, testMainHolder, i)
+            StyleGhost(g, specs[i], pw, ph)
+            g:ClearAllPoints()
+            g:SetPoint("TOPLEFT", testMainHolder, "TOPLEFT", 0, -(i - 1) * (ph + ps))
+        end
+        mainH = #specs * (ph + ps)
+        for i = 1, 5 do
+            local g = GetGhost(ghostPets, testPetHolder, i)
+            StyleGhost(g, PET_SPECS[i], pw, ph)
+            g:ClearAllPoints()
+            g:SetPoint("TOPLEFT", testPetHolder, "TOPLEFT", 0, -(i - 1) * (ph + ps))
+        end
+    end
+
+    -- sample focus bar, under the main group
+    ghostFocus = ghostFocus or NewGhost(testMainHolder)
+    StyleGhost(ghostFocus, { name = "Focus: Tankadin", class = "PALADIN", hp = 0.75 }, pw, ph)
+    ghostFocus:ClearAllPoints()
+    ghostFocus:SetPoint("TOPLEFT", testMainHolder, "TOPLEFT", 0, -(mainH + FOCUS_GAP))
+end
+
+function SetTestMode(on)
+    on = on and true or false
+    if on == TEST.mode or not db then return end
+    if on and InCombatLockdown() then
+        print("RhaanzHeal: can't start test mode in combat")
+        return
+    end
+    TEST.mode = on
+    if on then
+        TEST.prevUnlocked = handle:IsShown()
+        SetUnlocked(true)
+        testMainHolder:Show()
+        testPetHolder:Show()
+        LayoutGhosts()
+        print("RhaanzHeal: test mode on. Drag the green handle (main frames) and the blue handle (pets). Use the same button, or /rh test, to stop.")
+    else
+        testMainHolder:Hide()
+        testPetHolder:Hide()
+        SetUnlocked(TEST.prevUnlocked)
+    end
+    if TEST.refresh then TEST.refresh() end
+end
+
+-- keeps the samples in step with option changes
+C_Timer.NewTicker(0.5, function()
+    if TEST.mode and db then LayoutGhosts() end
+end)
+end -- test mode
+
+---------------------------------------------------------------
 -- Raid layout (positions every raid bar; out of combat only)
 ---------------------------------------------------------------
 local function ComputeRaidSlots()
@@ -1691,15 +2081,10 @@ local function Layout()
             petH = prows * (ph + ps)
         end
     end
-    w = math.max(w, petW)
-
-    local petTop = h + FOCUS_GAP
-    petContainer:ClearAllPoints()
-    petContainer:SetPoint("TOPLEFT", container, "TOPLEFT", 0, -petTop)
+    -- pets are a separate group now: they don't change the main frame's size
     petContainer:SetSize(math.max(petW, 1), math.max(petH, 1))
 
     local focusTop = h + FOCUS_GAP
-    if petH > 0 then focusTop = petTop + petH + FOCUS_GAP end
 
     container:SetSize(w, focusTop + ph)
     handle:SetSize(w, 16)
@@ -1813,6 +2198,7 @@ local function RefreshPets()
         end
     end
     SetGroupMode()
+    SetUnlocked(handle:IsShown())
     Layout()
     UpdateAll()
 end
@@ -2072,6 +2458,8 @@ end
 ---------------------------------------------------------------
 -- Options UI helpers
 ---------------------------------------------------------------
+local ToggleOptions
+do
 local opt, picker
 local RefreshBinds, RefreshTracked
 
@@ -2450,10 +2838,27 @@ local function BuildGeneralTab(tab)
     cb:SetChecked(handle:IsShown())
     cb:SetScript("OnClick", function(self)
         if InCombatLockdown() then self:SetChecked(handle:IsShown()) return end
-        handle:SetShown(self:GetChecked())
+        SetUnlocked(self:GetChecked())
     end)
     handle:HookScript("OnShow", function() cb:SetChecked(true) end)
     handle:HookScript("OnHide", function() cb:SetChecked(false) end)
+
+    -- test mode: sample frames to drag around
+    local testBtn = NewButton(tab, 190, 24, "")
+    testBtn:SetPoint("TOPLEFT", 270, -150)
+    local previewBtn = NewButton(tab, 190, 24, "")
+    previewBtn:SetPoint("TOPLEFT", 270, -180)
+    TEST.refresh = function()
+        testBtn:SetText(TEST.mode and "Stop test frames" or "Show test frames")
+        previewBtn:SetText(TEST.raid and "Preview: Raid (20)" or "Preview: Party")
+    end
+    TEST.refresh()
+    testBtn:SetScript("OnClick", function() SetTestMode(not TEST.mode) end)
+    previewBtn:SetScript("OnClick", function()
+        TEST.raid = not TEST.raid
+        TEST.refresh()
+        if TEST.mode then LayoutGhosts() end
+    end)
 
     MakeCheck(tab, "Fade out-of-range players", 16, -166, "rangeFade", UpdateRange)
 
@@ -2809,7 +3214,7 @@ local function BuildOptions()
     ShowTab("general")
 end
 
-local function ToggleOptions()
+function ToggleOptions()
     if not db then return end
     if not opt then
         BuildOptions()
@@ -2818,6 +3223,7 @@ local function ToggleOptions()
     end
     opt:SetShown(not opt:IsShown())
 end
+end -- options window
 
 ---------------------------------------------------------------
 -- Slash commands
@@ -2837,22 +3243,25 @@ SlashCmdList["RHAANZHEAL"] = function(msg)
         StartDebuffPreview()
     elseif cmd == "learned" then
         if db then ShowLearned() end
+    elseif cmd == "test" then
+        SetTestMode(not TEST.mode)
     elseif cmd == "unlock" or cmd == "lock" or cmd == "reset" then
         if InCombatLockdown() then
             print("RhaanzHeal: can't do that in combat")
             return
         end
         if cmd == "unlock" then
-            handle:Show()
+            SetUnlocked(true)
         elseif cmd == "lock" then
-            handle:Hide()
+            SetUnlocked(false)
         else
             container:ClearAllPoints()
             container:SetPoint("TOPLEFT", UIParent, "CENTER", -70, 120)
-            if db then db.pos = nil end
+            if db then db.pos = nil; db.petPos = nil end
+            ApplyPetPosition()
         end
     else
-        print("RhaanzHeal commands: /rh (options), /rh debufftest, /rh debuffdiag, /rh learned, /rh auradiag, /rh unlock, /rh lock, /rh reset, /rhmap")
+        print("RhaanzHeal commands: /rh (options), /rh debufftest, /rh debuffdiag, /rh learned, /rh auradiag, /rh test, /rh unlock, /rh lock, /rh reset, /rhmap")
     end
 end
 
@@ -2865,6 +3274,7 @@ f:RegisterEvent("PLAYER_ENTERING_WORLD")
 f:RegisterEvent("GROUP_ROSTER_UPDATE")
 f:RegisterEvent("PLAYER_ROLES_ASSIGNED")
 f:RegisterEvent("PLAYER_REGEN_ENABLED")
+f:RegisterEvent("PLAYER_REGEN_DISABLED")
 f:RegisterEvent("PLAYER_FOCUS_CHANGED")
 f:RegisterEvent("PLAYER_TARGET_CHANGED")
 f:RegisterEvent("RAID_TARGET_UPDATE")
@@ -2892,6 +3302,7 @@ f:SetScript("OnEvent", function(self, event, arg1)
             container:SetPoint(db.pos[1], UIParent, db.pos[2], db.pos[3], db.pos[4])
         end
         SetGroupMode()
+        ApplyPetPosition()
         FindRaidSelf()
         if db.showPets then EnsurePetBars() end
         ApplyTextOptions()
@@ -2901,6 +3312,14 @@ f:SetScript("OnEvent", function(self, event, arg1)
         return
     end
     if not db then return end
+
+    if event == "PLAYER_REGEN_DISABLED" then
+        if TEST.mode then
+            SetTestMode(false)
+            print("RhaanzHeal: test mode ended (entering combat).")
+        end
+        return
+    end
 
     if event == "PLAYER_REGEN_ENABLED" then
         auraBlindCombat = false     -- real aura data is readable again
@@ -2977,6 +3396,7 @@ end)
 ---------------------------------------------------------------
 -- Minimap button
 ---------------------------------------------------------------
+do
 local MM_ICON = "Interface\\AddOns\\RhaanzHeal\\RH"   -- RH.tga (no extension here)
 local atan2 = math.atan2 or math.atan
 
@@ -3031,7 +3451,7 @@ mm:SetScript("OnClick", function(self, button)
         if InCombatLockdown() then
             print("RhaanzHeal: can't lock/unlock in combat")
         else
-            handle:SetShown(not handle:IsShown())
+            SetUnlocked(not handle:IsShown())
         end
     else
         ToggleOptions()
@@ -3069,3 +3489,4 @@ SlashCmdList["RHAANZHEALMAP"] = function()
     mm:SetShown(not db.minimap.hide)
     print("RhaanzHeal: minimap button " .. (db.minimap.hide and "hidden" or "shown") .. ".")
 end
+end -- minimap button
