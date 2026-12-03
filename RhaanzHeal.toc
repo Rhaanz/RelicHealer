@@ -1,7 +1,0 @@
-## Interface: 16001
-## Title: RhaanzHeal
-## Notes: Healing raid frames
-## Author: Rhaanz
-## SavedVariables: RhaanzHealDB
-
-RhaanzHeal.lua
