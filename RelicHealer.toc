@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: RelicHealer
+## Notes: Healing raid frames
+## Author: Rhaanz
+## SavedVariables: RhaanzHealDB
+## IconTexture: Interface\AddOns\RelicHealer\RH
+
+RelicHealer.lua
