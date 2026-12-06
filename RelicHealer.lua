@@ -41,6 +41,10 @@ local DEFAULTS = {
     rangeFade = true,
     rangeAlpha = 0.4,
     showPets = false,
+    horizontal = false,       -- true: bars run left-to-right, buffs sit above each bar
+    focusDetached = false,    -- true: the focus bar is its own movable group
+    roleSort = false,         -- tanks on top, healers below, then DPS (party and raid groups)
+    showGrips = true,         -- small move grips at the bottom-left of the frames
     showHealthText = true,
     healthFormat = "PERCENT", -- PERCENT / DEFICIT / CURRENT / BOTH
     healthFontSize = 10,
@@ -88,6 +92,51 @@ local function Merge(dst, src)
             dst[k] = v
         end
     end
+end
+
+---------------------------------------------------------------
+-- Per-character spell data.
+-- Layout/appearance settings are shared by every character, but the
+-- click-cast spells (binds), tracked buffs and learned HoT durations are
+-- stored per character in db.chars["Name-Realm"]. db.binds / db.tracked /
+-- db.learned always point at the current character's tables.
+---------------------------------------------------------------
+local Chars = {}   -- per-character helpers (one local on purpose)
+
+function Chars.copyInto(dst, src)
+    for k in pairs(dst) do dst[k] = nil end
+    for k, v in pairs(src) do
+        if type(v) == "table" then
+            dst[k] = {}
+            Chars.copyInto(dst[k], v)
+        else
+            dst[k] = v
+        end
+    end
+end
+
+function Chars.select()
+    local charKey = (UnitName("player") or "?") .. "-" .. (GetRealmName() or "?")
+    Chars.key = charKey
+    local firstRun = (db.chars == nil)
+    db.chars = db.chars or {}
+    local c = db.chars[charKey]
+    if not c then
+        if firstRun then
+            -- upgrading from the old shared setup: the first character to log in
+            -- keeps the existing spells, everyone else starts empty
+            c = { binds = db.binds, tracked = db.tracked, learned = db.learned }
+            print("RelicHealer: spells are now saved per character. " .. charKey ..
+                  " kept the existing spells; other characters start empty (use /rh copyfrom to copy).")
+        else
+            c = { binds = {}, tracked = {}, learned = {} }
+        end
+        db.chars[charKey] = c
+    end
+    c.binds = c.binds or {}
+    c.tracked = c.tracked or {}
+    c.learned = c.learned or {}
+    db.binds, db.tracked, db.learned = c.binds, c.tracked, c.learned
 end
 
 local ROLE_TEXTURE = "Interface\\LFGFrame\\UI-LFG-ICON-PORTRAITROLES"
@@ -155,6 +204,14 @@ petAnchor:SetSize(1, 1)
 petAnchor:SetMovable(true)
 petAnchor:SetClampedToScreen(true)
 petAnchor:SetPoint("TOPLEFT", container, "BOTTOMLEFT", 0, -8)
+
+-- the focus bar lives on its own anchor: by default it sits under the main bars,
+-- or (focusDetached) it can be moved on its own
+local focusAnchor = CreateFrame("Frame", "RhaanzHealFocusAnchor", UIParent)
+focusAnchor:SetSize(DEFAULTS.width, DEFAULTS.height)
+focusAnchor:SetMovable(true)
+focusAnchor:SetClampedToScreen(true)
+focusAnchor:SetPoint("TOPLEFT", container, "BOTTOMLEFT", 0, 0)
 
 local petContainer = CreateFrame("Frame", nil, petAnchor)
 petContainer:SetPoint("TOPLEFT", petAnchor, "TOPLEFT", 0, 0)
@@ -237,15 +294,206 @@ function ApplyPetPosition()
     end
 end
 
--- lock / unlock: shows or hides both drag handles
+-- focus bar: its own drag handle and saved position (only used when detached)
+local focusHandle = CreateFrame("Frame", nil, focusAnchor)
+focusHandle:SetSize(110, 16)
+focusHandle:SetPoint("BOTTOMLEFT", focusAnchor, "TOPLEFT", 0, 2)
+focusHandle.bg = focusHandle:CreateTexture(nil, "BACKGROUND")
+focusHandle.bg:SetAllPoints()
+focusHandle.bg:SetColorTexture(0.95, 0.55, 0.1, 0.8)
+focusHandle.text = focusHandle:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+focusHandle.text:SetPoint("CENTER")
+focusHandle.text:SetText("Drag focus")
+focusHandle:EnableMouse(true)
+focusHandle:RegisterForDrag("LeftButton")
+
+local function StartFocusMove()
+    local l, t = focusAnchor:GetLeft(), focusAnchor:GetTop()
+    if l and t then
+        focusAnchor:ClearAllPoints()
+        focusAnchor:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", l, t)
+    end
+    focusAnchor:StartMoving()
+end
+local function StopFocusMove()
+    focusAnchor:StopMovingOrSizing()
+    local left, top = focusAnchor:GetLeft(), focusAnchor:GetTop()
+    if left and top then
+        focusAnchor:ClearAllPoints()
+        focusAnchor:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+        if db then db.focusPos = { "TOPLEFT", "BOTTOMLEFT", left, top } end
+    end
+end
+focusHandle:SetScript("OnDragStart", StartFocusMove)
+focusHandle:SetScript("OnDragStop", StopFocusMove)
+focusHandle:Hide()
+
+-- coupled: just under the main bars. detached: the saved spot (or where it was)
+local lastFocusTop = 0
+function TEST.applyFocus(focusTop)
+    if focusTop then lastFocusTop = focusTop end
+    focusAnchor:ClearAllPoints()
+    if db and db.focusDetached and db.focusPos then
+        focusAnchor:SetPoint(db.focusPos[1], UIParent, db.focusPos[2], db.focusPos[3], db.focusPos[4])
+    else
+        focusAnchor:SetPoint("TOPLEFT", container, "TOPLEFT", 0, -lastFocusTop)
+    end
+end
+
+-- called when the "move focus bar separately" option changes
+function TEST.focusModeChanged()
+    if db and db.focusDetached and not db.focusPos then
+        -- start from where the bar is now, so it doesn't jump
+        local l, t = focusAnchor:GetLeft(), focusAnchor:GetTop()
+        if l and t then db.focusPos = { "TOPLEFT", "BOTTOMLEFT", l, t } end
+    end
+end
+
+-- lock / unlock: shows or hides the drag handles
 function SetUnlocked(flag)
     flag = flag and true or false
     handle:SetShown(flag)
     petHandle:SetShown(flag and ((db and db.showPets) or TEST.mode) and true or false)
+    focusHandle:SetShown(flag and db and db.focusDetached and not TEST.mode and true or false)
+    TEST.focusHandle = focusHandle
+    TEST.updateGrips()
+end
+
+-- small move grips: bottom-left, just off the corner of each group.
+-- Faint until hovered. Hidden while unlocked (the big handles do that job),
+-- in combat (the frames are protected then), or when turned off in options.
+local GRIP_SIZE = 12
+local GRIP_FAINT = 0.25
+
+local function MakeGrip(parent, anchorTo, label, onStart, onStop, onReset)
+    local g = CreateFrame("Frame", nil, parent)
+    g:SetSize(GRIP_SIZE, GRIP_SIZE)
+    g:SetPoint("TOPRIGHT", anchorTo, "BOTTOMLEFT", -2, -2)
+    g:SetFrameStrata("MEDIUM")
+    g:SetClampedToScreen(true)
+    g:SetAlpha(GRIP_FAINT)
+    g.bg = g:CreateTexture(nil, "BACKGROUND")
+    g.bg:SetAllPoints()
+    g.bg:SetColorTexture(0, 0, 0, 0.6)
+    for col = 0, 1 do
+        for row = 0, 2 do
+            local d = g:CreateTexture(nil, "ARTWORK")
+            d:SetSize(2, 2)
+            d:SetPoint("TOPLEFT", 3 + col * 4, -(2 + row * 3))
+            d:SetColorTexture(1, 1, 1, 0.9)
+        end
+    end
+    g:EnableMouse(true)
+    g:RegisterForDrag("LeftButton")
+    g.dragging = false
+    g:SetScript("OnEnter", function(self)
+        self:SetAlpha(1)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(label, 1, 1, 1)
+        GameTooltip:AddLine("Drag to move", 0.8, 0.8, 0.8)
+        GameTooltip:AddLine("Shift+right-click to reset position", 0.8, 0.8, 0.8)
+        GameTooltip:Show()
+    end)
+    g:SetScript("OnLeave", function(self)
+        if not self.dragging then self:SetAlpha(GRIP_FAINT) end
+        GameTooltip:Hide()
+    end)
+    g:SetScript("OnDragStart", function(self)
+        if InCombatLockdown() then return end
+        self.dragging = true
+        self:SetAlpha(1)
+        GameTooltip:Hide()
+        onStart()
+    end)
+    g:SetScript("OnDragStop", function(self)
+        if not self.dragging then return end
+        self.dragging = false
+        onStop()
+        if not self:IsMouseOver() then self:SetAlpha(GRIP_FAINT) end
+    end)
+    g:SetScript("OnMouseUp", function(self, button)
+        if button == "RightButton" and IsShiftKeyDown() and not InCombatLockdown() then
+            onReset()
+        end
+    end)
+    g:Hide()
+    return g
+end
+
+local mainGrip = MakeGrip(container, container, "RelicHealer frames",
+    function() container:StartMoving() end,
+    function()
+        container:StopMovingOrSizing()
+        local left, top = container:GetLeft(), container:GetTop()
+        if left and top then
+            container:ClearAllPoints()
+            container:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+            if db then db.pos = { "TOPLEFT", "BOTTOMLEFT", left, top } end
+        end
+    end,
+    function()
+        container:ClearAllPoints()
+        container:SetPoint("TOPLEFT", UIParent, "CENTER", -70, 120)
+        if db then db.pos = nil end
+    end)
+
+local petGrip = MakeGrip(petAnchor, petContainer, "RelicHealer pets",
+    function()
+        -- detach from the main frame first so the pets move on their own
+        local l, t = petAnchor:GetLeft(), petAnchor:GetTop()
+        if l and t then
+            petAnchor:ClearAllPoints()
+            petAnchor:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", l, t)
+        end
+        petAnchor:StartMoving()
+    end,
+    function()
+        petAnchor:StopMovingOrSizing()
+        local left, top = petAnchor:GetLeft(), petAnchor:GetTop()
+        if left and top then
+            petAnchor:ClearAllPoints()
+            petAnchor:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+            if db then db.petPos = { "TOPLEFT", "BOTTOMLEFT", left, top } end
+        end
+    end,
+    function()
+        if db then db.petPos = nil end
+        ApplyPetPosition()
+    end)
+
+-- usedH: height of the real bars (so the grip sits just under the last one);
+-- havePets: whether any pet bar is actually in use right now
+function TEST.placeGrips(usedH, havePets)
+    mainGrip:ClearAllPoints()
+    mainGrip:SetPoint("TOPRIGHT", container, "TOPLEFT", -2, -(usedH + 2))
+    TEST.havePets = havePets and true or false
+    TEST.updateGrips()
+end
+
+local focusGrip = MakeGrip(focusAnchor, focusAnchor, "RelicHealer focus bar",
+    StartFocusMove,
+    StopFocusMove,
+    function()
+        if db then db.focusPos = nil end
+        TEST.applyFocus()
+    end)
+
+function TEST.updateGrips()
+    local ok = db and db.showGrips and not handle:IsShown() and not InCombatLockdown()
+    mainGrip:SetShown(ok and true or false)
+    petGrip:SetShown((ok and db.showPets and TEST.havePets) and true or false)
+    focusGrip:SetShown((ok and db.focusDetached and not TEST.mode) and true or false)
 end
 end -- pet handle
 
+local pendingGroupMode = false
 local function SetGroupMode()
+    -- these containers hold secure bars, so they can't be shown/hidden in combat
+    if InCombatLockdown() then
+        pendingGroupMode = true
+        return
+    end
+    pendingGroupMode = false
     local raid = IsInRaid()
     raidContainer:SetShown(raid)
     partyContainer:SetShown(not raid)
@@ -340,6 +588,15 @@ local function SizeBar(b, w, h)
     b.barW, b.barH = w, h
     b:SetSize(w, h)
     for _, ic in ipairs(b.auras) do ic:SetSize(h - 4, h - 4) end
+    -- buffs: to the right of the bar, or above it in horizontal mode
+    b.auraFrame:ClearAllPoints()
+    if db and db.horizontal then
+        b.auraFrame:SetSize(1, h - 4)
+        b.auraFrame:SetPoint("BOTTOMLEFT", b, "TOPLEFT", 0, 2)
+    else
+        b.auraFrame:SetSize(1, 1)
+        b.auraFrame:SetPoint("LEFT", b, "RIGHT", 3, 0)
+    end
     local rs = math.min(16, h - 4)
     b.role:SetSize(rs, rs)
     b.marker:SetSize(rs, rs)
@@ -1500,7 +1757,7 @@ end
 for i = 1, 40 do
     raidBars[i] = CreateBar("raid" .. i, true, raidContainer)
 end
-focusBar = CreateBar("focus", false, container)
+focusBar = CreateBar("focus", false, focusAnchor)
 
 local function UpdateAll()
     for _, b in ipairs(bars) do UpdateBar(b) end
@@ -1991,7 +2248,15 @@ local function ComputeRaidSlots()
         for g = 1, 8 do
             local list = byGroup[g]
             if list then
-                table.sort(list, function(a, b) return a.i < b.i end)
+                if db.roleSort then
+                    table.sort(list, function(a, b)
+                        local ra, rb = ROLE_ORDER[a.role] or 4, ROLE_ORDER[b.role] or 4
+                        if ra ~= rb then return ra < rb end
+                        return a.i < b.i
+                    end)
+                else
+                    table.sort(list, function(a, b) return a.i < b.i end)
+                end
                 for r, e in ipairs(list) do
                     slots[e.i] = { col = col, row = r - 1 }
                     if r > rows then rows = r end
@@ -2012,7 +2277,7 @@ local function ComputeRaidSlots()
 end
 
 -- Packs the pets that exist into columns of 5; pets that don't exist wait after them.
-local function LayoutPets(list, parent, w, h, s, colGap)
+local function LayoutPets(list, parent, w, h, s, colGap, strip)
     local PER_COL = 5
     local used, parked = {}, {}
     for _, b in ipairs(list) do
@@ -2024,7 +2289,13 @@ local function LayoutPets(list, parent, w, h, s, colGap)
         local row = slot % PER_COL
         SizeBar(b, w, h)
         b:ClearAllPoints()
-        b:SetPoint("TOPLEFT", parent, "TOPLEFT", col * (w + colGap), -row * (h + s))
+        if db.horizontal then
+            -- lines of up to 5 bars side by side, extra lines below; buff strip above each line
+            strip = strip or 0
+            b:SetPoint("TOPLEFT", parent, "TOPLEFT", row * (w + s), -(col * (strip + h + colGap) + strip))
+        else
+            b:SetPoint("TOPLEFT", parent, "TOPLEFT", col * (w + colGap), -row * (h + s))
+        end
         slot = slot + 1
     end
     for _, b in ipairs(used) do place(b) end
@@ -2041,59 +2312,137 @@ local function Layout()
     end
 
     local pw, ph, ps = db.width, db.height, db.spacing
-    for i, b in ipairs(partyBars) do
+    -- party order: normally fixed (you, party1..4); with role sort, bars that
+    -- exist go tank > healer > DPS and empty slots wait at the end
+    local order = {}
+    for i, b in ipairs(partyBars) do order[i] = b end
+    if db.roleSort then
+        local idx = {}
+        for i, b in ipairs(partyBars) do idx[b] = i end
+        table.sort(order, function(a, b)
+            local ea = UnitExists(a.unit) and true or false
+            local eb = UnitExists(b.unit) and true or false
+            if ea ~= eb then return ea end
+            local ra = ROLE_ORDER[UnitGroupRolesAssigned(a.unit)] or 4
+            local rb = ROLE_ORDER[UnitGroupRolesAssigned(b.unit)] or 4
+            if ra ~= rb then return ra < rb end
+            return idx[a] < idx[b]
+        end)
+    end
+    -- horizontal mode: bars run left to right and buffs sit in a strip above them
+    local horiz = db.horizontal and true or false
+    local function Strip(isRaid, barH)
+        local allowed = db.showAuras and ((not isRaid) or db.raidAuras)
+        return (horiz and allowed) and (barH - 1) or 0
+    end
+    local pStrip = Strip(false, ph)
+    for i, b in ipairs(order) do
         SizeBar(b, pw, ph)
         b:ClearAllPoints()
-        b:SetPoint("TOPLEFT", partyContainer, "TOPLEFT", 0, -(i - 1) * (ph + ps))
+        if horiz then
+            b:SetPoint("TOPLEFT", partyContainer, "TOPLEFT", (i - 1) * (pw + ps), -pStrip)
+        else
+            b:SetPoint("TOPLEFT", partyContainer, "TOPLEFT", 0, -(i - 1) * (ph + ps))
+        end
     end
-    local partyH = #partyBars * (ph + ps)
-    partyContainer:SetSize(pw, partyH)
+    local partyW, partyH
+    if horiz then
+        partyW = #partyBars * (pw + ps) - ps
+        partyH = pStrip + ph
+    else
+        partyW = pw
+        partyH = #partyBars * (ph + ps)
+    end
+    partyContainer:SetSize(partyW, partyH)
 
     local rw, rh, rs = db.raidWidth, db.raidHeight, db.raidSpacing
-    local auraRoom = db.raidAuras and (MAX_RAID_AURAS * (rh - 3) + 3) or 0
+    local auraRoom = (db.raidAuras and not horiz) and (MAX_RAID_AURAS * (rh - 3) + 3) or 0
     local colStep = rw + db.raidColSpacing + auraRoom
     local rowStep = rh + rs
+    local rStrip = Strip(true, rh)
+    local xStep = rw + rs                       -- horizontal: next bar in the line
+    local lineStep = rStrip + rh + db.raidColSpacing   -- horizontal: next line (group / column)
     local slots, cols, rows = ComputeRaidSlots()
     for i, b in ipairs(raidBars) do
         SizeBar(b, rw, rh)
         local s = slots[i]
         b:ClearAllPoints()
-        b:SetPoint("TOPLEFT", raidContainer, "TOPLEFT", s.col * colStep, -s.row * rowStep)
+        if horiz then
+            -- same slots as vertical mode, turned on their side:
+            -- a group (or a "column" in role mode) becomes a line
+            b:SetPoint("TOPLEFT", raidContainer, "TOPLEFT", s.row * xStep, -(s.col * lineStep + rStrip))
+        else
+            b:SetPoint("TOPLEFT", raidContainer, "TOPLEFT", s.col * colStep, -s.row * rowStep)
+        end
     end
-    local raidW = math.max(rw, cols * colStep - db.raidColSpacing)
-    local raidH = math.max(rowStep, rows * rowStep)
+    local raidW, raidH
+    if horiz then
+        raidW = math.max(rw, rows * xStep - rs)
+        raidH = math.max(rStrip + rh, cols * lineStep - db.raidColSpacing)
+    else
+        raidW = math.max(rw, cols * colStep - db.raidColSpacing)
+        raidH = math.max(rowStep, rows * rowStep)
+    end
     raidContainer:SetSize(raidW, raidH)
 
     local w, h
-    if IsInRaid() then w, h = raidW, raidH else w, h = pw, partyH end
+    if IsInRaid() then w, h = raidW, raidH else w, h = partyW, partyH end
     w = math.max(w, 100)
 
     -- pets: their own group under the main bars
     local petW, petH = 0, 0
     if db.showPets and petBarsBuilt then
         if IsInRaid() then
-            local pcols, prows = LayoutPets(petRaidBars, petRaidContainer, rw, rh, rs, db.raidColSpacing)
-            petW = math.max(rw, pcols * (rw + db.raidColSpacing) - db.raidColSpacing)
-            petH = prows * (rh + rs)
+            local pcols, prows = LayoutPets(petRaidBars, petRaidContainer, rw, rh, rs, db.raidColSpacing, rStrip)
+            if horiz then
+                petW = math.max(rw, prows * (rw + rs) - rs)
+                petH = pcols * (rStrip + rh + db.raidColSpacing) - (pcols > 0 and db.raidColSpacing or 0)
+            else
+                petW = math.max(rw, pcols * (rw + db.raidColSpacing) - db.raidColSpacing)
+                petH = prows * (rh + rs)
+            end
         else
-            local _, prows = LayoutPets(petPartyBars, petPartyContainer, pw, ph, ps, 0)
-            petW = pw
-            petH = prows * (ph + ps)
+            local pcols, prows = LayoutPets(petPartyBars, petPartyContainer, pw, ph, ps, horiz and ps or 0, pStrip)
+            if horiz then
+                petW = math.max(pw, prows * (pw + ps) - ps)
+                petH = pcols * (pStrip + ph + ps) - (pcols > 0 and ps or 0)
+            else
+                petW = pw
+                petH = prows * (ph + ps)
+            end
         end
     end
     -- pets are a separate group now: they don't change the main frame's size
     petContainer:SetSize(math.max(petW, 1), math.max(petH, 1))
 
-    local focusTop = h + FOCUS_GAP
+    local focusTop = h + FOCUS_GAP + Strip(false, ph)
 
-    container:SetSize(w, focusTop + ph)
-    handle:SetSize(w, 16)
+    -- detached focus bar: the main frame doesn't reserve room for it
+    container:SetSize(w, db.focusDetached and h or (focusTop + ph))
+    handle:SetSize(horiz and math.min(w, 140) or w, 16)
 
+    focusAnchor:SetSize(pw, ph)
+    TEST.applyFocus(focusTop)
     SizeBar(focusBar, pw, ph)
     focusBar:ClearAllPoints()
-    focusBar:SetPoint("TOPLEFT", container, "TOPLEFT", 0, -focusTop)
+    focusBar:SetPoint("TOPLEFT", focusAnchor, "TOPLEFT", 0, 0)
 
     pendingLayout = false
+
+    -- move grips: just under the last real bar, not under the empty slots
+    local usedH
+    if horiz then
+        usedH = IsInRaid() and raidH or (pStrip + ph)
+    elseif IsInRaid() then
+        usedH = math.max(rowStep, rows * rowStep) - rs
+    else
+        local n = 1
+        for i, b in ipairs(order) do
+            if UnitExists(b.unit) then n = i end
+        end
+        usedH = n * (ph + ps) - ps
+    end
+    TEST.placeGrips(usedH, petH > 0)
 end
 
 local function ApplyColors()
@@ -2861,7 +3210,23 @@ local function BuildGeneralTab(tab)
     end)
 
     MakeCheck(tab, "Fade out-of-range players", 16, -166, "rangeFade", UpdateRange)
+    MakeCheck(tab, "Sort by role (tank, healer, DPS)", 266, -250, "roleSort", function()
+        Layout()
+    end)
+    MakeCheck(tab, "Horizontal bars (buffs above)", 266, -298, "horizontal", function()
+        Layout()
+    end)
+    MakeCheck(tab, "Move focus bar separately", 266, -274, "focusDetached", function()
+        TEST.focusModeChanged()
+        Layout()
+        if TEST.focusHandle then
+            TEST.focusHandle:SetShown(handle:IsShown() and db.focusDetached and not TEST.mode and true or false)
+        end
+        TEST.updateGrips()
+    end)
+    MakeCheck(tab, "Show move grips", 266, -226, "showGrips", function() TEST.updateGrips() end)
 
+    Hdr(tab, "Layout", 270, -204)
     Hdr(tab, "Pets", 20, -204)
     MakeCheck(tab, "Show pets (own group, owner's class color)", 16, -222, "showPets", RefreshPets)
 
@@ -3228,6 +3593,46 @@ end -- options window
 ---------------------------------------------------------------
 -- Slash commands
 ---------------------------------------------------------------
+function Chars.copyFrom(arg)
+    if InCombatLockdown() then
+        print("RelicHealer: can't do that in combat")
+        return
+    end
+    local names = {}
+    for k in pairs(db.chars) do
+        if k ~= Chars.key then names[#names + 1] = k end
+    end
+    table.sort(names)
+    arg = (arg or ""):lower()
+    if arg == "" then
+        print("RelicHealer: this character is " .. Chars.key .. ". Saved characters:")
+        if #names == 0 then print("  (none yet)") end
+        for _, k in ipairs(names) do print("  " .. k) end
+        if #names > 0 then print("Use /rh copyfrom Name-Realm to copy their spells to this character.") end
+        return
+    end
+    local found
+    for _, k in ipairs(names) do
+        if k:lower() == arg or k:lower():match("^" .. arg:gsub("%p", "%%%0") .. "%-") then
+            found = k
+            break
+        end
+    end
+    if not found then
+        print("RelicHealer: no saved character matches '" .. arg .. "'. Type /rh copyfrom to list them.")
+        return
+    end
+    local src = db.chars[found]
+    Chars.copyInto(db.binds, src.binds)
+    Chars.copyInto(db.tracked, src.tracked)
+    Chars.copyInto(db.learned, src.learned)
+    ApplyBindings()
+    if RefreshBinds then pcall(RefreshBinds) end
+    if RefreshTracked then pcall(RefreshTracked) end
+    UpdateAll()
+    print("RelicHealer: copied spells from " .. found .. ". Spells this class can't cast will simply do nothing; clear or change them in the options.")
+end
+
 SLASH_RHAANZHEAL1 = "/rh"
 SlashCmdList["RHAANZHEAL"] = function(msg)
     msg = msg or ""
@@ -3243,6 +3648,8 @@ SlashCmdList["RHAANZHEAL"] = function(msg)
         StartDebuffPreview()
     elseif cmd == "learned" then
         if db then ShowLearned() end
+    elseif cmd == "copyfrom" or cmd == "chars" then
+        if db then Chars.copyFrom(msg:match("^%S*%s+(.-)%s*$")) end
     elseif cmd == "test" then
         SetTestMode(not TEST.mode)
     elseif cmd == "unlock" or cmd == "lock" or cmd == "reset" then
@@ -3257,11 +3664,12 @@ SlashCmdList["RHAANZHEAL"] = function(msg)
         else
             container:ClearAllPoints()
             container:SetPoint("TOPLEFT", UIParent, "CENTER", -70, 120)
-            if db then db.pos = nil; db.petPos = nil end
+            if db then db.pos = nil; db.petPos = nil; db.focusPos = nil end
             ApplyPetPosition()
+            TEST.applyFocus()
         end
     else
-        print("RelicHealer commands: /rh (options), /rh debufftest, /rh debuffdiag, /rh learned, /rh auradiag, /rh test, /rh unlock, /rh lock, /rh reset, /rhmap")
+        print("RelicHealer commands: /rh (options), /rh debufftest, /rh debuffdiag, /rh learned, /rh copyfrom, /rh auradiag, /rh test, /rh unlock, /rh lock, /rh reset, /rhmap")
     end
 end
 
@@ -3297,6 +3705,7 @@ f:SetScript("OnEvent", function(self, event, arg1)
         RhaanzHealDB = RhaanzHealDB or {}
         db = RhaanzHealDB
         Merge(db, DEFAULTS)
+        Chars.select()
         if db.pos then
             container:ClearAllPoints()
             container:SetPoint(db.pos[1], UIParent, db.pos[2], db.pos[3], db.pos[4])
@@ -3309,11 +3718,13 @@ f:SetScript("OnEvent", function(self, event, arg1)
         Layout()
         ApplyColors()
         ApplyBindings()
+        TEST.updateGrips()
         return
     end
     if not db then return end
 
     if event == "PLAYER_REGEN_DISABLED" then
+        TEST.updateGrips()
         if TEST.mode then
             SetTestMode(false)
             print("RelicHealer: test mode ended (entering combat).")
@@ -3324,9 +3735,11 @@ f:SetScript("OnEvent", function(self, event, arg1)
     if event == "PLAYER_REGEN_ENABLED" then
         auraBlindCombat = false     -- real aura data is readable again
         pending = nil
+        if pendingGroupMode then SetGroupMode() end
         if db.showPets and not petBarsBuilt then EnsurePetBars() end
         if pendingApply then ApplyBindings() end
         if pendingLayout then Layout() end
+        TEST.updateGrips()
         UpdateAll()
         EnsureDebuffRows()          -- build any debuff widgets that were waiting for combat to end
         return
